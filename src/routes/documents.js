@@ -276,10 +276,10 @@ documentsRouter.get(
       if (search) {
         const phoneDigits = search.replace(/\D/g, '');
         searchClause = `AND (
-          la.application_number LIKE CAST(:search AS TEXT)
-          OR la.id LIKE CAST(:search AS TEXT)
-          OR up.full_name LIKE CAST(:search AS TEXT)
-          OR up.email LIKE CAST(:search AS TEXT)
+          CAST(la.application_number AS TEXT) ILIKE CAST(:search AS TEXT)
+          OR CAST(la.id AS TEXT) ILIKE CAST(:search AS TEXT)
+          OR up.full_name ILIKE CAST(:search AS TEXT)
+          OR up.email ILIKE CAST(:search AS TEXT)
           OR up.phone LIKE CAST(:search AS TEXT)
           OR REPLACE(REPLACE(REPLACE(up.phone, ' ', ''), '-', ''), '+', '') LIKE :phone_digits
         )`;

@@ -27,5 +27,16 @@ export async function ensureMilestone3Schema() {
     if (!isIgnorableEnsureError(err)) throw err;
   }
 
+  // Marks rows written by the lender-policy bulk upload, so a re-upload replaces only those
+  // and never touches rates entered by hand in the Interest Matrix screen.
+  try {
+    await client.query(`
+      ALTER TABLE interest_matrix_rates
+      ADD COLUMN IF NOT EXISTS import_source VARCHAR(32) NULL
+    `);
+  } catch (err) {
+    if (!isIgnorableEnsureError(err)) throw err;
+  }
+
   ensured = true;
 }

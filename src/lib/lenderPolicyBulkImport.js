@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import * as XLSX from 'xlsx';
 
 import { getPool } from '../db/pool.js';
+import { ensureMilestone3Schema } from '../db/ensureMilestone3Schema.js';
 import { newId } from './ids.js';
 import {
   ensurePolicyConsoleSchema,
@@ -1040,8 +1041,26 @@ async function upsertProduct(conn, row, idMap) {
   return { productId, action: 'created' };
 }
 
+const BULK_PRICING_SOURCE = 'bulk_policy';
+
+function productPricingScope(product) {
+  return {
+    productType: product.data?.product_category_slug || product.category?.slug || 'home_loan',
+    loanType: product.category?.loanType || 'home_loan',
+  };
+}
+
+/**
+ * Pricing_Rules replace the bulk-imported rates for every lender + product category present in
+ * the sheet (re-uploading the downloaded live file must not duplicate rates). Rates typed in by
+ * hand in the Interest Matrix screen are kept. Scopes are cleared once up-front, because two
+ * products of one lender can share a category and must not wipe each other's fresh rows.
+ */
 async function upsertPricingRules(conn, sheets, idMap, result) {
   const rows = sheets.Pricing_Rules || [];
+  if (!rows.length) return;
+
+  const valid = [];
   for (const row of rows) {
     const product = idMap.products[row.Product_ID];
     if (!product) {
@@ -1053,8 +1072,36 @@ async function upsertPricingRules(conn, sheets, idMap, result) {
       result.pricingSkipped += 1;
       continue;
     }
-    const productType = product.data?.product_category_slug || product.category?.slug || 'home_loan';
-    const loanType = product.category?.loanType || 'home_loan';
+    valid.push({ row, product, rate });
+  }
+
+  const scopes = new Map();
+  for (const { product } of valid) {
+    const { productType, loanType } = productPricingScope(product);
+    scopes.set(`${product.bankId}|${productType.toLowerCase()}|${loanType.toLowerCase()}`, {
+      bank_id: product.bankId,
+      product_type: productType,
+      loan_type: loanType,
+    });
+  }
+  result.pricingReplaced = 0;
+  for (const scope of scopes.values()) {
+    const [deleted] = await conn.execute(
+      `DELETE FROM interest_matrix_rates
+       WHERE bank_id = :bank_id
+         AND LOWER(COALESCE(product_type, '')) = LOWER(:product_type)
+         AND LOWER(COALESCE(loan_type, '')) = LOWER(:loan_type)
+         AND (
+           import_source = :source
+           OR (import_source IS NULL AND modified_by IS NULL AND change_note LIKE :legacy_note)
+         )`,
+      { ...scope, source: BULK_PRICING_SOURCE, legacy_note: 'Bulk import%' },
+    );
+    result.pricingReplaced += Number(deleted?.affectedRows ?? deleted?.rowCount ?? 0) || 0;
+  }
+
+  for (const { row, product, rate } of valid) {
+    const { productType, loanType } = productPricingScope(product);
     const scoreMin = toNumber(row.Minimum_CIBIL, 0) || 0;
     const scoreMax = toNumber(row.Maximum_CIBIL, 900) || 900;
     const amountMin = toNumber(product.data?.min_loan_amount, 0) || 0;
@@ -1067,12 +1114,12 @@ async function upsertPricingRules(conn, sheets, idMap, result) {
          id, bank_id, product_type, loan_type,
          credit_score_min, credit_score_max,
          loan_amount_min, loan_amount_max,
-         term_min, term_max, interest_rate, status, change_note
+         term_min, term_max, interest_rate, status, change_note, import_source
        ) VALUES (
          :id, :bank_id, :product_type, :loan_type,
          :score_min, :score_max,
          :amount_min, :amount_max,
-         :term_min, :term_max, :rate, 'active', :note
+         :term_min, :term_max, :rate, 'active', :note, :import_source
        )`,
       {
         id: newId(),
@@ -1087,6 +1134,7 @@ async function upsertPricingRules(conn, sheets, idMap, result) {
         term_max: termMax,
         rate,
         note: `Bulk import ${row.Rule_ID || ''} risk ${row.Risk_Grade || ''}`.trim(),
+        import_source: BULK_PRICING_SOURCE,
       },
     );
     result.pricingImported += 1;
@@ -1102,15 +1150,17 @@ async function upsertDocumentRules(conn, sheets, idMap, result) {
     byProduct[row.Product_ID].push(row);
   }
 
-  for (const [productKey, docRows] of Object.entries(byProduct)) {
+  // Clear each lender + category scope once up-front: two products of one lender can share a
+  // category, and clearing per product would wipe the rows just written for the other one.
+  const clearedScopes = new Set();
+  const sortOrderByScope = new Map();
+  for (const productKey of Object.keys(byProduct)) {
     const product = idMap.products[productKey];
-    if (!product) {
-      result.documentsSkipped += 1;
-      continue;
-    }
-    const productType = product.data?.product_category_slug || product.category?.slug || 'home_loan';
-    const loanType = product.category?.loanType || 'home_loan';
-
+    if (!product) continue;
+    const { productType, loanType } = productPricingScope(product);
+    const scopeKey = `${product.bankId}|${productType.toLowerCase()}|${loanType.toLowerCase()}`;
+    if (clearedScopes.has(scopeKey)) continue;
+    clearedScopes.add(scopeKey);
     await conn.execute(
       `DELETE FROM document_requirements
        WHERE bank_id = :bank_id
@@ -1122,8 +1172,18 @@ async function upsertDocumentRules(conn, sheets, idMap, result) {
         loan_type: loanType,
       },
     );
+  }
 
-    let sortOrder = 0;
+  for (const [productKey, docRows] of Object.entries(byProduct)) {
+    const product = idMap.products[productKey];
+    if (!product) {
+      result.documentsSkipped += 1;
+      continue;
+    }
+    const { productType, loanType } = productPricingScope(product);
+    const scopeKey = `${product.bankId}|${productType.toLowerCase()}|${loanType.toLowerCase()}`;
+
+    let sortOrder = sortOrderByScope.get(scopeKey) || 0;
     for (const doc of docRows) {
       const title = String(doc.Document_Name || doc.Document_Code || '').trim();
       if (!title) continue;
@@ -1162,6 +1222,7 @@ async function upsertDocumentRules(conn, sheets, idMap, result) {
       sortOrder += 1;
       result.documentsCreated += 1;
     }
+    sortOrderByScope.set(scopeKey, sortOrder);
     result.documentsUpdated += 1;
   }
 }
@@ -1495,6 +1556,28 @@ async function upsertPolicyPackFromSheets(conn, sheets, idMap, result, committed
     }
   }
 
+  // Rows tied to a draft version are swapped in when that version is activated (see
+  // activateVersionPolicyData). Rows with no version are live straight away, so a re-upload
+  // must replace that product's unversioned rows instead of stacking duplicates on top.
+  const clearUnversioned = async (table, productRows) => {
+    const cleared = new Set();
+    for (const row of productRows) {
+      const product = idMap.products[row.Product_ID];
+      if (!product || versionByProduct[row.Product_ID] || cleared.has(product.productId)) continue;
+      cleared.add(product.productId);
+      await conn.execute(
+        `DELETE FROM ${table}
+         WHERE bank_id = :bank_id AND bank_product_id = :bank_product_id AND version_id IS NULL`,
+        { bank_id: product.bankId, bank_product_id: product.productId },
+      );
+    }
+  };
+  await clearUnversioned('property_ltv_rules', sheets.LTV_Rules || []);
+  await clearUnversioned('risk_exception_rules', [
+    ...(sheets.Risk_Rules || []),
+    ...(sheets.Exceptions || []),
+  ]);
+
   for (const row of sheets.LTV_Rules || []) {
     const product = idMap.products[row.Product_ID];
     if (!product) continue;
@@ -1721,6 +1804,7 @@ export async function commitImportJob(jobId, committedBy) {
     const softConn = await pool.getConnection();
     try {
       try {
+        await ensureMilestone3Schema(); // interest_matrix_rates.import_source
         await softConn.beginTransaction();
         await upsertPricingRules(softConn, sheets, idMap, result);
         await softConn.commit();
@@ -1899,6 +1983,7 @@ export function buildPolicyTemplateWorkbook() {
       [`3. Operators on Rule_Conditions: ${ALLOWED_RULE_OPERATORS.join(', ')}`],
       ['4. Decision actions: PASS / REVIEW / FAIL'],
       ['5. Geo runs after FOIR/LTV/credit — not inside product rules.'],
+      ['6. Re-uploading: Lenders/Products are updated by code (remove = set Status INACTIVE). For every product in the file, Pricing_Rules, Document_Rules, LTV_Rules and Risk_Rules/Exceptions REPLACE the previously uploaded rows (no duplicates). Rates added by hand in Interest Matrix are kept. Eligibility sheets become a new draft version.'],
     ]),
     'README',
   );
@@ -2135,3 +2220,10 @@ export async function buildLivePolicyWorkbook() {
   }
   return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
 }
+
+/** Internal publish steps, exported only for tests. */
+export const __bulkImportInternals = {
+  upsertPricingRules,
+  upsertDocumentRules,
+  upsertPolicyPackFromSheets,
+};

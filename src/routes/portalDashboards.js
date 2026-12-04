@@ -27,6 +27,11 @@ import {
 } from '../lib/agentCommissionLedger.js';
 import { buildAgentRecentActivities } from '../lib/agentRecentActivities.js';
 import { getNextCommissionPayoutDateIso } from '../lib/commissionPayoutCycle.js';
+import {
+  applyAgentBoardStages,
+  boardStageForStatus,
+  setAgentBoardStage,
+} from '../lib/agentBoardStages.js';
 import { buildAgentCircularDownloadPath } from '../lib/learningFileDelivery.js';
 import {
   autoAssignApplicationsForEmployeeVerification,
@@ -37,14 +42,6 @@ export const portalDashboardsRouter = Router();
 
 function mapAppToClient(row) {
   const data = typeof row.data === 'string' ? JSON.parse(row.data || '{}') : row.data || {};
-  const statusMap = {
-    draft: 'new',
-    submitted: 'in-progress',
-    pending: 'in-progress',
-    under_review: 'in-progress',
-    approved: 'submitted',
-    rejected: 'submitted',
-  };
   const rawStatus = row.status || 'draft';
   const loanAmountValue =
     data.requested_loan_amount
@@ -62,7 +59,7 @@ function mapAppToClient(row) {
       ? `₹${Number(loanAmountValue).toLocaleString('en-IN')}`
       : '—',
     loanAmountValue: loanAmountValue != null ? Number(loanAmountValue) : null,
-    status: statusMap[rawStatus] || 'in-progress',
+    status: boardStageForStatus(rawStatus),
     priority: data.admin_priority || 'medium',
     daysActive: row.created_at
       ? `${Math.max(0, Math.floor((Date.now() - new Date(row.created_at)) / 86400000))} days ago`
@@ -554,6 +551,8 @@ portalDashboardsRouter.get('/agent/dashboard', authenticate, async (req, res, ne
         .catch(() => {});
     }
 
+    const boardClients = await applyAgentBoardStages(pool, agentId, apps.map(mapAppToClient));
+
     res.json({
       profile: {
         name: displayName,
@@ -606,8 +605,8 @@ portalDashboardsRouter.get('/agent/dashboard', authenticate, async (req, res, ne
           change: profile?.is_active ? 'Live' : 'Off',
         },
       ],
-      clients: apps.map(mapAppToClient),
-      applications: apps.map(mapAppToClient),
+      clients: boardClients,
+      applications: boardClients,
       pipelineLeads,
       commissions: commissionConfig ? [commissionConfig] : [],
       commissionEntries: allCommissionEntries,
@@ -689,6 +688,38 @@ portalDashboardsRouter.get('/agent/dashboard', authenticate, async (req, res, ne
     next(err);
   }
 });
+
+/**
+ * Agent moves a client card on their dashboard board. This stores the agent's own board
+ * position only; the application's real status is never changed from here (that is staff /
+ * bank workflow, and agents must not be able to approve or reject).
+ */
+portalDashboardsRouter.patch(
+  '/agent/clients/:applicationId/board-stage',
+  authenticate,
+  async (req, res, next) => {
+    try {
+      if (req.auth.role !== 'agent' && !['admin', 'super_admin'].includes(req.auth.role)) {
+        const e = new Error('Agent access only');
+        e.status = 403;
+        throw e;
+      }
+      const pool = getPool();
+      const agentId = req.auth.userId;
+      const agentCode = await ensureAgentCodeForUser(pool, agentId).catch(() => null);
+      const stage = String(req.body?.stage || '').trim();
+      const saved = await setAgentBoardStage(pool, {
+        agentId,
+        agentCode,
+        applicationId: req.params.applicationId,
+        stage,
+      });
+      res.json(saved);
+    } catch (err) {
+      next(err);
+    }
+  },
+);
 
 portalDashboardsRouter.get('/employee/access', authenticate, async (req, res, next) => {
   try {

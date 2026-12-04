@@ -130,7 +130,7 @@ async function demoProposal({ payload }) {
     proposalNumber: `PROP-${Math.random().toString(36).slice(2, 8).toUpperCase()}`,
     paymentMode: 'redirect',
     paymentUrl: payload?.returnUrl
-      ? `${payload.returnUrl}?status=success&demo=1`
+      ? `${payload.returnUrl}${String(payload.returnUrl).includes('?') ? '&' : '?'}status=success&demo=1`
       : 'https://example.com/payment',
   };
 }
