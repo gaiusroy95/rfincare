@@ -119,7 +119,7 @@ export async function updateOAuthSettings({ global: globalInput, providers: prov
          ON CONFLICT (provider) DO UPDATE SET
            enabled = EXCLUDED.enabled,
            client_id = EXCLUDED.client_id,
-           client_secret = COALESCE(NULLIF(EXCLUDED.client_secret, ''), client_secret),
+           client_secret = COALESCE(NULLIF(EXCLUDED.client_secret, ''), oauth_provider_config.client_secret),
            redirect_uri = EXCLUDED.redirect_uri,
            updated_by = EXCLUDED.updated_by`,
         {

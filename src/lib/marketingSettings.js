@@ -140,7 +140,7 @@ export async function updateMarketingSettings(input, updatedBy) {
        ga_enabled = EXCLUDED.ga_enabled,
        meta_pixel_id = EXCLUDED.meta_pixel_id,
        meta_pixel_enabled = EXCLUDED.meta_pixel_enabled,
-       meta_conversions_api_token = COALESCE(NULLIF(EXCLUDED.meta_conversions_api_token, ''), meta_conversions_api_token),
+       meta_conversions_api_token = COALESCE(NULLIF(EXCLUDED.meta_conversions_api_token, ''), marketing_settings.meta_conversions_api_token),
        custom_head_html = EXCLUDED.custom_head_html,
        custom_body_html = EXCLUDED.custom_body_html,
        seo_site_name = EXCLUDED.seo_site_name,
